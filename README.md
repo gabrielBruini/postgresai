@@ -1,98 +1,215 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# PostgresAI
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Database Copilot que analisa queries PostgreSQL e gera recomendações técnicas usando agentes de IA e **evidências reais do banco** (`EXPLAIN` e `pg_stat_statements`), em vez de adivinhações do LLM.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+Construído com **NestJS**, **LangGraphJS**, **LangChain** e **Ollama** (LLM local).
 
-## Description
+---
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+## Como funciona
 
-## Project setup
+A análise nunca parte de achismo do modelo: primeiro coletamos evidências do PostgreSQL, depois o LLM **interpreta dados reais**.
 
-```bash
-$ npm install
+```
+POST /analysis
+      │
+      ▼
+AnalysisService ──► LangGraph workflow
+                         │
+                         ▼
+                  collectEvidence   → roda EXPLAIN no Postgres (READ ONLY)
+                         │
+        ┌────────────┬───┴────────┬────────────┬────────────┐   (em paralelo)
+        ▼            ▼            ▼            ▼            ▼
+   sqlAnalyzer   parsePlan   performance     index      security
+        └────────────┴────────────┴────┬───────┴────────────┘
+                                        ▼
+                                  buildReport      → summary + overallSeverity
+                                        │
+                                        ▼
+                                 AnalysisReport (JSON)
 ```
 
-## Compile and run the project
+Os 5 agentes de análise rodam **em paralelo** (após o EXPLAIN) e o `buildReport` junta os resultados — cerca de 2.6x mais rápido que execução sequencial. Cada agente tem **responsabilidade única**, um **prompt próprio** e retorna **structured output** validado com Zod.
+
+---
+
+## Stack
+
+| Camada | Tecnologia |
+|---|---|
+| Framework | NestJS + TypeScript |
+| Orquestração de agentes | LangGraphJS |
+| LLM | Ollama (local) via LangChain |
+| Banco | PostgreSQL + TypeORM (acesso read-only) |
+| Validação de output | Zod |
+| Validação de input | class-validator |
+| Infra | Docker Compose |
+
+---
+
+## Pré-requisitos
+
+- **Node.js 20+**
+- **Docker** (para o PostgreSQL)
+- **[Ollama](https://ollama.com)** rodando localmente
+
+---
+
+## Setup
+
+### 1. Variáveis de ambiente
 
 ```bash
-# development
-$ npm run start
-
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+cp .env.example .env
 ```
 
-## Run tests
+```env
+DB_HOST=localhost
+DB_PORT=5432
+DB_USER=postgres
+DB_PASSWORD=postgres
+DB_NAME=postgres
+
+OLLAMA_URL=http://localhost:11434
+OLLAMA_MODEL=llama3.2
+
+NODE_ENV=development
+```
+
+### 2. Subir o PostgreSQL
+
+O `docker-compose.yml` já habilita a extensão `pg_stat_statements` via `shared_preload_libraries`.
 
 ```bash
-# unit tests
-$ npm run test
-
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
+docker-compose up -d
 ```
 
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+Habilite a extensão (uma vez):
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+docker exec postgresai-postgres-1 psql -U postgres -d postgres \
+  -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+> **Opcional** — para testar `POST /analysis` com tabelas reais, há um seed em `src/database/seed.sql`:
+> ```bash
+> docker exec -i postgresai-postgres-1 psql -U postgres -d postgres < src/database/seed.sql
+> ```
 
-## Resources
+### 3. Baixar o modelo do Ollama
 
-Check out a few resources that may come in handy when working with NestJS:
+```bash
+ollama pull llama3.2
+```
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+### 4. Subir a aplicação
 
-## Support
+```bash
+npm install
+npm run start:dev
+```
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+A API sobe em `http://localhost:3000`.
 
-## Stay in touch
+---
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+## Rotas
 
-## License
+### `POST /analysis`
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+Analisa uma query SQL na hora e retorna o relatório completo.
+
+```bash
+curl -X POST http://localhost:3000/analysis \
+  -H "Content-Type: application/json" \
+  -d '{"query": "SELECT * FROM orders o JOIN users u ON o.user_id = u.id WHERE o.status = '\''pending'\''"}'
+```
+
+Resposta (`AnalysisReport`):
+
+```jsonc
+{
+  "summary": "Query usa sequential scan na tabela orders...",
+  "overallSeverity": "HIGH",
+  "sqlAnalysis": { "queryType": "SELECT", "tables": ["orders", "users"], "...": "..." },
+  "executionPlan": { "nodeType": "Seq Scan", "totalCost": 500, "...": "..." },
+  "performanceFindings": [ { "severity": "HIGH", "problem": "...", "recommendation": "..." } ],
+  "indexRecommendations": [ { "severity": "HIGH", "table": "orders", "columns": ["status"], "...": "..." } ],
+  "securityFindings": []
+}
+```
+
+**Validação de segurança:** somente queries que começam com `SELECT` ou `WITH` são aceitas, e ponto-e-vírgula é bloqueado. Requisições inválidas retornam `400`.
+
+### `GET /stats`
+
+Consulta o `pg_stat_statements`, identifica as queries mais lentas e retorna um relatório de performance interpretado pelo LLM.
+
+```bash
+# todas as queries registradas
+curl http://localhost:3000/stats
+
+# apenas queries com tempo médio > 500ms
+curl "http://localhost:3000/stats?minTime=500"
+```
+
+Retorna `503` se o `pg_stat_statements` não estiver habilitado ou não houver queries acima do threshold.
+
+### `DELETE /stats`
+
+Reseta as estatísticas do `pg_stat_statements` (`pg_stat_statements_reset()`). Útil para criar uma janela de observação limpa.
+
+```bash
+curl -X DELETE http://localhost:3000/stats   # 204 No Content
+```
+
+---
+
+## Segurança
+
+Duas camadas protegem contra SQL injection:
+
+1. **Validação na entrada** (`IsSelectQuery`) — só aceita `SELECT`/`WITH`, rejeita `;` (bloqueia multi-statement).
+2. **Transação `READ ONLY`** — o `EXPLAIN` roda dentro de `BEGIN READ ONLY ... ROLLBACK`, então nenhum DML é executado mesmo que a validação seja contornada. (`EXPLAIN` sem `ANALYZE` também não executa a query.)
+
+Erros de query do PostgreSQL (tabela inexistente, sintaxe inválida, etc. — classe `42XXX`) são convertidos em `400 Bad Request` em vez de `500`.
+
+---
+
+## Testes
+
+```bash
+npm test           # unitários (43 testes)
+npm run test:cov   # com cobertura
+```
+
+Padrão NestJS com `TestingModule`, mocks por agente no `beforeEach`. Cada agente, o workflow, o service de stats e o validador de SQL têm testes.
+
+---
+
+## Estrutura
+
+```
+src/
+  analysis/          # POST /analysis — workflow LangGraph
+    workflow/        #   graph.state.ts + analysis.workflow.ts
+    dto/
+  stats/             # GET/DELETE /stats — pg_stat_statements
+  ai/
+    ai.service.ts    # ChatOllama (format: json)
+    agents/          # um agente por pasta, um prompt por agente
+  postgres/          # acesso read-only (EXPLAIN, pg_stat_statements)
+  shared/
+    types/           # tipos do domínio
+    schemas/         # SeveritySchema (normaliza LOW/HIGH do LLM)
+    validators/      # IsSelectQuery
+  database/          # conexão TypeORM
+```
+
+---
+
+## Notas de configuração do LLM
+
+- O Ollama é configurado com `format: 'json'` para forçar saída JSON válida.
+- Se o `GET /stats` ou `POST /analysis` estiver lento, troque para um modelo mais leve no `.env` (ex: `OLLAMA_MODEL=llama3.2:1b` ou `qwen2.5:3b`).
